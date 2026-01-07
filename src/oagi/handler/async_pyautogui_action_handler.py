@@ -6,47 +6,264 @@
 #  Licensed under the MIT License.
 # -----------------------------------------------------------------------------
 
-import asyncio
+import sys
+import time
 
-from ..types import Action
-from .pyautogui_action_handler import PyautoguiActionHandler, PyautoguiConfig
+from pydantic import BaseModel, Field
+
+from ..exceptions import check_optional_dependency
+from ..types import Action, ActionType, parse_coords, parse_drag_coords, parse_scroll
+from .capslock_manager import CapsLockManager
+
+check_optional_dependency("pyautogui", "PyautoguiActionHandler", "desktop")
+import pyautogui  # noqa: E402
+
+if sys.platform == "darwin":
+    from . import _macos
+elif sys.platform == "win32":
+    from . import _windows
 
 
-class AsyncPyautoguiActionHandler:
+class PyautoguiConfig(BaseModel):
+    """Configuration for PyautoguiActionHandler."""
+
+    drag_duration: float = Field(
+        default=0.5, description="Duration for drag operations in seconds"
+    )
+    scroll_amount: int = Field(
+        default=2 if sys.platform == "darwin" else 100,
+        description="Amount to scroll (positive for up, negative for down)",
+    )
+    wait_duration: float = Field(
+        default=1.0, description="Duration for wait actions in seconds"
+    )
+    action_pause: float = Field(
+        default=0.1, description="Pause between PyAutoGUI actions in seconds"
+    )
+    hotkey_interval: float = Field(
+        default=0.1, description="Interval between key presses in hotkey combinations"
+    )
+    capslock_mode: str = Field(
+        default="session",
+        description="Caps lock handling mode: 'session' (internal state) or 'system' (OS-level)",
+    )
+    macos_ctrl_to_cmd: bool = Field(
+        default=True,
+        description="Replace 'ctrl' with 'command' in hotkey combinations on macOS",
+    )
+
+
+class PyautoguiActionHandler:
     """
-    Async wrapper for PyautoguiActionHandler that runs actions in a thread pool.
+    Handles actions to be executed using PyAutoGUI.
 
-    This allows PyAutoGUI operations to be non-blocking in async contexts,
-    enabling concurrent execution of other async tasks while GUI actions are performed.
+    This class provides functionality for handling and executing a sequence of
+    actions using the PyAutoGUI library. It processes a list of actions and executes
+    them as per the implementation.
+
+    Methods:
+        __call__: Executes the provided list of actions.
+
+    Args:
+        actions (list[Action]): List of actions to be processed and executed.
     """
 
     def __init__(self, config: PyautoguiConfig | None = None):
-        """Initialize with optional configuration.
-
-        Args:
-            config: PyautoguiConfig instance for customizing behavior
-        """
-        self.sync_handler = PyautoguiActionHandler(config=config)
+        # Use default config if none provided
         self.config = config or PyautoguiConfig()
+        # Get screen dimensions for coordinate denormalization
+        self.screen_width, self.screen_height = pyautogui.size()
+        # Set default delay between actions
+        pyautogui.PAUSE = self.config.action_pause
+        # Initialize caps lock manager
+        self.caps_manager = CapsLockManager(mode=self.config.capslock_mode)
 
     def reset(self):
         """Reset handler state.
 
-        Delegates to the underlying synchronous handler's reset method.
         Called at automation start/end and when FINISH action is received.
+        Resets the internal capslock state.
         """
-        self.sync_handler.reset()
+        self.caps_manager.reset()
 
-    async def __call__(self, actions: list[Action]) -> None:
+    def _denormalize_coords(self, x: float, y: float) -> tuple[int, int]:
+        """Convert coordinates from 0-1000 range to actual screen coordinates.
+
+        Also handles corner coordinates to prevent PyAutoGUI fail-safe trigger.
+        Corner coordinates (0,0), (0,max), (max,0), (max,max) are offset by 1 pixel.
         """
-        Execute actions asynchronously using a thread pool executor.
+        screen_x = int(x * self.screen_width / 1000)
+        screen_y = int(y * self.screen_height / 1000)
 
-        This prevents PyAutoGUI operations from blocking the async event loop,
-        allowing other coroutines to run while GUI actions are being performed.
+        # Prevent fail-safe by adjusting corner coordinates
+        # Check if coordinates are at screen corners (with small tolerance)
+        if screen_x < 1:
+            screen_x = 1
+        elif screen_x > self.screen_width - 1:
+            screen_x = self.screen_width - 1
 
-        Args:
-            actions: List of actions to execute
-        """
-        loop = asyncio.get_event_loop()
-        # Run the synchronous handler in a thread pool to avoid blocking
-        await loop.run_in_executor(None, self.sync_handler, actions)
+        if screen_y < 1:
+            screen_y = 1
+        elif screen_y > self.screen_height - 1:
+            screen_y = self.screen_height - 1
+
+        return screen_x, screen_y
+
+    def _parse_coords(self, args_str: str) -> tuple[int, int]:
+        """Extract x, y coordinates from argument string."""
+        coords = parse_coords(args_str)
+        if not coords:
+            raise ValueError(f"Invalid coordinates format: {args_str}")
+        return self._denormalize_coords(coords[0], coords[1])
+
+    def _parse_drag_coords(self, args_str: str) -> tuple[int, int, int, int]:
+        """Extract x1, y1, x2, y2 coordinates from drag argument string."""
+        coords = parse_drag_coords(args_str)
+        if not coords:
+            raise ValueError(f"Invalid drag coordinates format: {args_str}")
+        x1, y1 = self._denormalize_coords(coords[0], coords[1])
+        x2, y2 = self._denormalize_coords(coords[2], coords[3])
+        return x1, y1, x2, y2
+
+    def _parse_scroll(self, args_str: str) -> tuple[int, int, str]:
+        """Extract x, y, direction from scroll argument string."""
+        result = parse_scroll(args_str)
+        if not result:
+            raise ValueError(f"Invalid scroll format: {args_str}")
+        x, y = self._denormalize_coords(result[0], result[1])
+        return x, y, result[2]
+
+    def _normalize_key(self, key: str) -> str:
+        """Normalize key names for consistency."""
+        key = key.strip().lower()
+        # Normalize caps lock variations
+        hotkey_variations_mapping = {
+            "capslock": ["caps_lock", "caps", "capslock"],
+            "pgup": ["page_up", "pageup"],
+            "pgdn": ["page_down", "pagedown"],
+        }
+        for normalized, variations in hotkey_variations_mapping.items():
+            if key in variations:
+                return normalized
+        # Remap ctrl to command on macOS if enabled
+        if self.config.macos_ctrl_to_cmd and sys.platform == "darwin" and key == "ctrl":
+            return "command"
+        return key
+
+    def _parse_hotkey(self, args_str: str) -> list[str]:
+        """Parse hotkey string into list of keys."""
+        # Remove parentheses if present
+        args_str = args_str.strip("()")
+        # Split by '+' to get individual keys
+        keys = [self._normalize_key(key) for key in args_str.split("+")]
+        return keys
+
+    def _execute_single_action(self, action: Action) -> None:
+        """Execute a single action once."""
+        arg = action.argument.strip("()")  # Remove outer parentheses if present
+
+        match action.type:
+            case ActionType.CLICK:
+                x, y = self._parse_coords(arg)
+                pyautogui.click(x, y)
+
+            case ActionType.LEFT_DOUBLE:
+                x, y = self._parse_coords(arg)
+                if sys.platform == "darwin":
+                    _macos.macos_click(x, y, clicks=2)
+                else:
+                    pyautogui.doubleClick(x, y)
+
+            case ActionType.LEFT_TRIPLE:
+                x, y = self._parse_coords(arg)
+                if sys.platform == "darwin":
+                    _macos.macos_click(x, y, clicks=3)
+                else:
+                    pyautogui.tripleClick(x, y)
+
+            case ActionType.RIGHT_SINGLE:
+                x, y = self._parse_coords(arg)
+                pyautogui.rightClick(x, y)
+
+            case ActionType.DRAG:
+                x1, y1, x2, y2 = self._parse_drag_coords(arg)
+                pyautogui.moveTo(x1, y1)
+                pyautogui.dragTo(
+                    x2, y2, duration=self.config.drag_duration, button="left"
+                )
+
+            case ActionType.HOTKEY:
+                keys = self._parse_hotkey(arg)
+                # Check if this is a caps lock key press
+                if len(keys) == 1 and keys[0] == "capslock":
+                    if self.caps_manager.should_use_system_capslock():
+                        # System mode: use OS-level caps lock
+                        pyautogui.hotkey(
+                            "capslock", interval=self.config.hotkey_interval
+                        )
+                    else:
+                        # Session mode: toggle internal state
+                        self.caps_manager.toggle()
+                else:
+                    # Regular hotkey combination
+                    pyautogui.hotkey(*keys, interval=self.config.hotkey_interval)
+
+            case ActionType.TYPE:
+                # Remove quotes if present
+                text = arg.strip("\"'")
+                # Apply caps lock transformation if needed
+                text = self.caps_manager.transform_text(text)
+                # Use platform-specific typing that ignores system capslock
+                if sys.platform == "darwin":
+                    _macos.typewrite_exact(text)
+                elif sys.platform == "win32":
+                    _windows.typewrite_exact(text)
+                else:
+                    # Fallback for other platforms
+                    pyautogui.typewrite(text)
+
+            case ActionType.SCROLL:
+                x, y, direction = self._parse_scroll(arg)
+                pyautogui.moveTo(x, y)
+                scroll_amount = (
+                    self.config.scroll_amount
+                    if direction == "up"
+                    else -self.config.scroll_amount
+                )
+                pyautogui.scroll(scroll_amount)
+
+            case ActionType.FINISH:
+                # Task completion - reset handler state
+                self.reset()
+
+            case ActionType.WAIT:
+                # Parse wait duration from argument (milliseconds) or use default
+                try:
+                    duration_ms = int(arg) if arg else int(self.config.wait_duration * 1000)
+                    duration_sec = duration_ms / 1000.0
+                except (ValueError, TypeError):
+                    duration_sec = self.config.wait_duration
+                time.sleep(duration_sec)
+
+            case ActionType.CALL_USER:
+                # Call user - implementation depends on requirements
+                print("User intervention requested")
+
+            case _:
+                print(f"Unknown action type: {action.type}")
+
+    def _execute_action(self, action: Action) -> None:
+        """Execute an action, potentially multiple times."""
+        count = action.count or 1
+
+        for _ in range(count):
+            self._execute_single_action(action)
+
+    def __call__(self, actions: list[Action]) -> None:
+        """Execute the provided list of actions."""
+        for action in actions:
+            try:
+                self._execute_action(action)
+            except Exception as e:
+                print(f"Error executing action {action.type}: {e}")
+                raise
