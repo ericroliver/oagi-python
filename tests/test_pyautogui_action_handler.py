@@ -112,6 +112,26 @@ def test_wait_action(handler, mock_pyautogui, config):
         mock_sleep.assert_called_once_with(config.wait_duration)
 
 
+def test_wait_action_with_custom_duration(handler, mock_pyautogui):
+    with patch("time.sleep") as mock_sleep:
+        # Test wait with 15000 milliseconds (15 seconds)
+        action = Action(type=ActionType.WAIT, argument="15000", count=1)
+        handler([action])
+        mock_sleep.assert_called_once_with(15.0)
+        
+        mock_sleep.reset_mock()
+        # Test wait with 5000 milliseconds (5 seconds)
+        action = Action(type=ActionType.WAIT, argument="5000", count=1)
+        handler([action])
+        mock_sleep.assert_called_once_with(5.0)
+        
+        mock_sleep.reset_mock()
+        # Test wait with 500 milliseconds (0.5 seconds)
+        action = Action(type=ActionType.WAIT, argument="500", count=1)
+        handler([action])
+        mock_sleep.assert_called_once_with(0.5)
+
+
 def test_hotkey_with_custom_interval(mock_pyautogui):
     custom_config = PyautoguiConfig(hotkey_interval=0.5)
     handler = PyautoguiActionHandler(config=custom_config)
